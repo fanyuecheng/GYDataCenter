@@ -13,22 +13,38 @@
 @implementation GYReflection
 
 + (NSString *)propertyTypeOfClass:(Class)classType propertyName:(NSString *)propertyName {
-    static NSMutableDictionary *cache = nil;
-    static dispatch_once_t pred;
-    dispatch_once(&pred, ^{
-        cache = [[NSMutableDictionary alloc] init];
-    });
-    @synchronized(cache) {
-        NSMutableDictionary *propertyTypeMap = [cache objectForKey:NSStringFromClass(classType)];
+    // Cache by the class object itself, not by NSStringFromClass: two classes
+    // with the same name loaded from different images must not share entries.
+    static const void * const kPropertyTypeMapKey = &kPropertyTypeMapKey;
+    @synchronized([GYReflection class]) {
+        NSMutableDictionary *propertyTypeMap = objc_getAssociatedObject(classType, kPropertyTypeMapKey);
         if (!propertyTypeMap) {
             propertyTypeMap = [[NSMutableDictionary alloc] init];
-            [cache setObject:propertyTypeMap forKey:NSStringFromClass(classType)];
+            objc_setAssociatedObject(classType, kPropertyTypeMapKey, propertyTypeMap, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         NSString *type = [propertyTypeMap objectForKey:propertyName];
         if (!type) {
             objc_property_t property = class_getProperty(classType, [propertyName UTF8String]);
-            NSString *attributes = [NSString stringWithCString:property_getAttributes(property) encoding:NSUTF8StringEncoding];
-            
+            if (!property) {
+                // The property does not exist on the class (typo or renamed).
+                // property_getAttributes(NULL) has undefined behavior.
+                NSLog(@"DB Error: Class %@ has no property named '%@'. Check +persistentProperties.",
+                      NSStringFromClass(classType), propertyName);
+                return nil;
+            }
+            const char *attributesCString = property_getAttributes(property);
+            if (!attributesCString) {
+                NSLog(@"DB Error: Cannot read the attributes of property '%@' of class %@.",
+                      propertyName, NSStringFromClass(classType));
+                return nil;
+            }
+            NSString *attributes = [NSString stringWithCString:attributesCString encoding:NSUTF8StringEncoding];
+            if (!attributes) {
+                NSLog(@"DB Error: Cannot decode the attributes of property '%@' of class %@.",
+                      propertyName, NSStringFromClass(classType));
+                return nil;
+            }
+
             if ([attributes hasPrefix:@"T@"]) {
                 NSArray *substrings = [attributes componentsSeparatedByString:@"\""];
                 if ([substrings count] >= 2) {
@@ -82,12 +98,17 @@
                 } else if ([attributes hasPrefix:@"T*"]) {
                     type = @"char *";
                 } else {
-                    NSAssert(0, @"Unkonwn type");
+                    // Leave type nil. Inserting nil into the cache would throw,
+                    // and reporting an unknown type is more useful than crashing.
+                    NSLog(@"DB Error: Unsupported type encoding '%@' for property '%@' of class %@.",
+                          attributes, propertyName, NSStringFromClass(classType));
                 }
             }
-            [propertyTypeMap setObject:type forKey:propertyName];
+            if (type) {
+                [propertyTypeMap setObject:type forKey:propertyName];
+            }
         }
-        
+
         return type;
     }
 }

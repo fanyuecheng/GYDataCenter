@@ -58,5 +58,8 @@ typedef NS_ENUM(NSUInteger, GYPropertyType) {
     GYPropertyTypeDate,
     GYPropertyTypeData,
     GYPropertyTypeTransformable,
-    GYPropertyTypeRelationship
+    GYPropertyTypeRelationship,
+    // A real class that is neither a model nor transformable: archived with
+    // NSCoding. Unlike GYPropertyTypeUndefined this is a valid property type.
+    GYPropertyTypeObject
 };

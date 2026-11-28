@@ -18,6 +18,12 @@ typedef NS_ENUM(NSInteger, GYSQLJoinType) {
 
 @protocol GYModelObjectProtocol;
 
+/**
+ * Cache callbacks. They run inside the database's serial queue, so an
+ * implementation must not call back into GYDBRunner (for example to load
+ * objects): FMDB does not allow re-entering the same queue and the call would
+ * deadlock. GYDataContext implements these using an in-memory dictionary only.
+ */
 @protocol GYDBCache <NSObject>
 
 - (id)objectOfClass:(Class<GYModelObjectProtocol>)modelClass id:(id)objectId;
@@ -120,9 +126,12 @@ typedef NS_ENUM(NSInteger, GYSQLJoinType) {
  *
  * @param object The object to be saved.
  *
+ * @return YES if the row was written; NO if the object was nil/fault or the
+ *         write failed (the error is logged).
+ *
  */
 
-- (void)saveObject:(id<GYModelObjectProtocol>)object;
+- (BOOL)saveObject:(id<GYModelObjectProtocol>)object;
 
 /**
  *
@@ -148,20 +157,43 @@ typedef NS_ENUM(NSInteger, GYSQLJoinType) {
  *
  * @param arguments Values to bind to the where clause.
  *
+ * @return The number of rows changed, or -1 if the update failed or the set
+ *         contained nothing but the primary key (logged). Updating the primary
+ *         key is not supported and is ignored.
+ *
  */
 
-- (void)updateClass:(Class<GYModelObjectProtocol>)modelClass
-                set:(NSDictionary *)set
-              where:(NSString *)where
-          arguments:(NSArray *)arguments;
+- (NSInteger)updateClass:(Class<GYModelObjectProtocol>)modelClass
+                     set:(NSDictionary *)set
+                   where:(NSString *)where
+               arguments:(NSArray *)arguments;
 
 - (void)beginTransactionForDbName:(NSString *)dbName;
 
-- (void)commitTransactionForDbName:(NSString *)dbName;
+/**
+ * @return YES if the transaction was rolled back instead of committed because
+ *         a nested transaction had failed. Cache layers must be invalidated in
+ *         that case, since the writes are gone from the database.
+ */
+- (BOOL)commitTransactionForDbName:(NSString *)dbName;
+
+- (void)rollbackTransactionForDbName:(NSString *)dbName;
 
 - (void)vacuumAllDBs;
 
-- (void)synchronizeDB:(NSString *)dbName;
+/**
+ * Flushes pending writes and closes the database.
+ *
+ * Call it while no other operation is using dbName. GYDataContext serializes it
+ * with every other operation on the same database through the per-database
+ * queue; calling the runner directly from multiple threads at once is not
+ * supported.
+ *
+ * @return NO if the database was skipped because a transaction is open or it
+ *         was used again during synchronization (the caller keeps running and
+ *         should retry later).
+ */
+- (BOOL)synchronizeDB:(NSString *)dbName;
 
 @end
 

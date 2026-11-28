@@ -14,6 +14,13 @@
 
 + (GYPropertyType)propertyTypeOfClass:(Class)classType propertyName:(NSString *)propertyName;
 
+/**
+ * YES for C scalar properties (integer, float, boolean), which cannot be set to
+ * nil through KVC. Object properties (string, date, data, transformable,
+ * relationship) return NO.
+ */
++ (BOOL)isScalarPropertyType:(GYPropertyType)type;
+
 + (NSArray *)persistentPropertiesForClass:(Class<GYModelObjectProtocol>)modelClass;
 
 + (NSArray *)allColumnsForClass:(Class<GYModelObjectProtocol>)modelClass;

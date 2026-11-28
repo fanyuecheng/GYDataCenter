@@ -11,27 +11,43 @@
 #endif
 
 #import "GYDBRunner.h"
-#import "FMDatabaseQueue+Async.h"
+#import <FMDB/FMDB.h>
 #import "GYDCUtilities.h"
 #import "GYModelObjectProtocol.h"
 #import "GYReflection.h"
 #import <objc/runtime.h>
 #import <UIKit/UIKit.h>
 
-#ifdef DEBUG
+// Writes are wrapped in a long-lived transaction that is committed once per
+// interval. This is a performance trade-off: if the process crashes or is
+// killed, up to kTransactionTimeInterval seconds of writes are lost. Call
+// -synchronizeDB: / -synchronizeAllData (or use -inTransaction:) when
+// durability matters.
 static const BOOL kAutoTransaction = YES;
-#else
-static const BOOL kAutoTransaction = YES;
-#endif
-
 static const double kTransactionTimeInterval = 1;
 
 @interface GYDatabaseInfo : NSObject
 
+@property (nonatomic, copy) NSString *dbName;
 @property (nonatomic, strong) FMDatabaseQueue *databaseQueue;
 @property (nonatomic, strong) NSMutableSet *updatedTables;
-@property (nonatomic, strong) dispatch_source_t timer;
+// Atomic: created under the _databaseInfos lock, read from the database queue.
+@property (atomic, strong) dispatch_source_t timer;
+@property (nonatomic, strong) dispatch_queue_t commitQueue;
+// YES while the timer is dispatch_suspend'ed. A suspended dispatch source must
+// be resumed before it is released, so the cancel path checks this.
+@property (nonatomic, assign) BOOL timerSuspended;
 @property (nonatomic, assign) BOOL needCommitTransaction;
+@property (nonatomic, assign) BOOL inExplicitTransaction;
+// The connection is closed by -synchronizeDB:. The next use opens a fresh
+// FMDatabase, which needs shouldCacheStatements set again.
+@property (nonatomic, assign) BOOL needsStatementCacheSetup;
+// Nesting depth of explicit transactions. SQLite has no nested transactions,
+// so only the outermost begin/commit touches the database.
+@property (nonatomic, assign) NSInteger transactionDepth;
+// Set when a nested transaction rolls back; the outermost commit then rolls
+// back the whole transaction instead of committing it.
+@property (nonatomic, assign) BOOL needsRollback;
 @property (nonatomic, assign) NSInteger writeCount;
 
 @end
@@ -92,13 +108,13 @@ static const double kTransactionTimeInterval = 1;
                   arguments:(NSArray *)arguments {
     NSMutableArray *objects = [[NSMutableArray alloc] init];
     
-    NSString *columnSql = @"*";
-    if ([modelClass fts] && [modelClass primaryKey] && !properties) {
+    if ([modelClass fts] && [modelClass primaryKey] && !properties.count) {
         properties = [GYDCUtilities persistentPropertiesForClass:modelClass];
     }
-    if (properties.count) {
-        columnSql = [self columnSqlForClass:modelClass properties:properties withPrefix:NO];
-    }
+    // Always select the mapped columns explicitly. With "SELECT *", a column
+    // left over from a property removed from the model would shift every
+    // following column onto the wrong property.
+    NSString *columnSql = [self columnSqlForClass:modelClass properties:properties withPrefix:NO];
     NSMutableString *sql = [[NSMutableString alloc] initWithFormat:@"SELECT %@ FROM %@", columnSql, [modelClass tableName]];
     if (where) {
         [sql appendFormat:@" %@", where];
@@ -108,20 +124,33 @@ static const double kTransactionTimeInterval = 1;
         length = [GYDCUtilities persistentPropertiesForClass:modelClass].count;
     }
     NSMutableArray *indexedProperties = [[NSMutableArray alloc] initWithCapacity:length];
-    
+    BOOL loadsAllProperties = [self class:modelClass loadsAllProperties:properties];
+
     GYDatabaseInfo *databaseInfo = [self databaseInfoForClass:modelClass];
-    [databaseInfo.databaseQueue syncInDatabase:^(FMDatabase *db) {
+    [databaseInfo.databaseQueue inDatabase:^(FMDatabase *db) {
         FMResultSet *resultSet = [db executeQuery:sql withArgumentsInArray:arguments];
         while ([resultSet next]) {
             id object = [self objectOfClass:modelClass
                                   resultSet:resultSet
                                       range:NSMakeRange(0, length)
-                                 properties:indexedProperties];
+                                 properties:indexedProperties
+                         loadsAllProperties:loadsAllProperties];
             [objects addObject:object];
         }
     }];
     
     return objects;
+}
+
+- (BOOL)class:(Class<GYModelObjectProtocol>)modelClass
+loadsAllProperties:(NSArray *)properties {
+    // An empty array means the same as nil everywhere else in this class: the
+    // query selects all persistent properties.
+    if (!properties.count) {
+        return YES;
+    }
+    NSArray *allProperties = [GYDCUtilities persistentPropertiesForClass:modelClass];
+    return [[NSSet setWithArray:properties] isEqualToSet:[NSSet setWithArray:allProperties]];
 }
 
 - (NSArray *)objectsOfClass:(Class<GYModelObjectProtocol>)leftClass
@@ -132,14 +161,21 @@ static const double kTransactionTimeInterval = 1;
               joinCondition:(NSString *)joinCondition
                       where:(NSString *)where
                   arguments:(NSArray *)arguments {
-    NSAssert([[leftClass dbName] isEqualToString:[rightClass dbName]], @"Tables in join sql should come from the same db");
-    
-    NSString *columnSql = @"*";
-    if (leftProperties.count || rightProperties.count) {
-        NSString *leftColumnSql = [self columnSqlForClass:leftClass properties:leftProperties withPrefix:YES];
-        NSString *rightColumnSql = [self columnSqlForClass:rightClass properties:rightProperties withPrefix:YES];
-        columnSql = [[NSString alloc] initWithFormat:@"%@,%@", leftColumnSql, rightColumnSql];
+    if (![[leftClass dbName] isEqualToString:[rightClass dbName]]) {
+        // Joining tables from different database connections would silently
+        // query the right table from the left database.
+        NSLog(@"DB Error: Tables in a join must come from the same database ('%@' vs '%@').",
+              [leftClass dbName], [rightClass dbName]);
+        NSAssert(NO, @"Tables in join sql should come from the same db");
+        return @[ @[], @[] ];
     }
+
+    // Explicit columns for the same reason as the non-join query: "SELECT *"
+    // would misalign the column-to-property mapping when the table has a
+    // leftover column that no longer maps to a property.
+    NSString *leftColumnSql = [self columnSqlForClass:leftClass properties:leftProperties withPrefix:YES];
+    NSString *rightColumnSql = [self columnSqlForClass:rightClass properties:rightProperties withPrefix:YES];
+    NSString *columnSql = [[NSString alloc] initWithFormat:@"%@,%@", leftColumnSql, rightColumnSql];
     
     NSString *join = @"INNER JOIN";
     switch (joinType) {
@@ -157,7 +193,13 @@ static const double kTransactionTimeInterval = 1;
             break;
     }
     
-    NSMutableString *sql = [[NSMutableString alloc] initWithFormat:@"SELECT %@ FROM %@ %@ %@ ON %@", columnSql, [leftClass tableName], join, [rightClass tableName], joinCondition];
+    // SQLite allows JOIN without a constraint (it behaves like a cross join).
+    // A CROSS JOIN must not have one. Only append "ON" when a condition exists,
+    // otherwise "%@" with a nil condition would produce the invalid "ON (null)".
+    NSMutableString *sql = [[NSMutableString alloc] initWithFormat:@"SELECT %@ FROM %@ %@ %@", columnSql, [leftClass tableName], join, [rightClass tableName]];
+    if (joinCondition.length) {
+        [sql appendFormat:@" ON %@", joinCondition];
+    }
     if (where) {
         [sql appendFormat:@" %@", where];
     }
@@ -174,20 +216,24 @@ static const double kTransactionTimeInterval = 1;
         rightLength = [GYDCUtilities persistentPropertiesForClass:rightClass].count;
     }
     NSMutableArray *rightIndexedProperties = [[NSMutableArray alloc] initWithCapacity:rightLength];
-    
+    BOOL leftLoadsAllProperties = [self class:leftClass loadsAllProperties:leftProperties];
+    BOOL rightLoadsAllProperties = [self class:rightClass loadsAllProperties:rightProperties];
+
     GYDatabaseInfo *databaseInfo = [self databaseInfoForClass:leftClass];
     [self databaseInfoForClass:rightClass];
-    [databaseInfo.databaseQueue syncInDatabase:^(FMDatabase *db) {
+    [databaseInfo.databaseQueue inDatabase:^(FMDatabase *db) {
         FMResultSet *resultSet = [db executeQuery:sql withArgumentsInArray:arguments];
         while ([resultSet next]) {
             [leftObjects addObject:[self objectOfClass:leftClass
                                              resultSet:resultSet
                                                  range:NSMakeRange(0, leftLength)
-                                            properties:leftIndexedProperties]];
+                                            properties:leftIndexedProperties
+                                    loadsAllProperties:leftLoadsAllProperties]];
             [rightObjects addObject:[self objectOfClass:rightClass
                                               resultSet:resultSet
                                                   range:NSMakeRange(leftLength, rightLength)
-                                             properties:rightIndexedProperties]];
+                                             properties:rightIndexedProperties
+                                     loadsAllProperties:rightLoadsAllProperties]];
         }
     }];
     
@@ -197,10 +243,23 @@ static const double kTransactionTimeInterval = 1;
 - (NSString *)columnSqlForClass:(Class<GYModelObjectProtocol>)modelClass
                      properties:(NSArray *)properties
                      withPrefix:(BOOL)withPrefix {
-    if (!properties) {
+    if (!properties.count) {
         properties = [GYDCUtilities persistentPropertiesForClass:modelClass];
     }
-    
+
+    // -objectOfClass: recognizes the primary key by its position in the result
+    // set (index 0 of the range), so the primary key must always be selected
+    // first. Do not rely on the order the model declares its properties in.
+    NSString *primaryKey = [modelClass primaryKey];
+    if (primaryKey &&
+        [properties containsObject:primaryKey] &&
+        ![[properties firstObject] isEqualToString:primaryKey]) {
+        NSMutableArray *orderedProperties = [properties mutableCopy];
+        [orderedProperties removeObject:primaryKey];
+        [orderedProperties insertObject:primaryKey atIndex:0];
+        properties = orderedProperties;
+    }
+
     NSMutableString *columnSql = [[NSMutableString alloc] init];
     NSString *tableName = [modelClass tableName];
     for (NSUInteger i = 0; i < [properties count]; ++i) {
@@ -225,7 +284,11 @@ static const double kTransactionTimeInterval = 1;
     return columnSql;
 }
 
-- (id)objectOfClass:(Class<GYModelObjectProtocol>)modelClass resultSet:(FMResultSet *)resultSet range:(NSRange)range properties:(NSMutableArray *)properties {
+- (id)objectOfClass:(Class<GYModelObjectProtocol>)modelClass
+          resultSet:(FMResultSet *)resultSet
+              range:(NSRange)range
+         properties:(NSMutableArray *)properties
+ loadsAllProperties:(BOOL)loadsAllProperties {
     id object = nil;
     for (NSInteger i = range.location; i < range.location + range.length; ++i) {
         NSInteger index = i - range.location;
@@ -234,7 +297,7 @@ static const double kTransactionTimeInterval = 1;
             [properties addObject:[GYDCUtilities propertyForClass:modelClass column:column]];
         }
         NSString *property = [properties objectAtIndex:index];
-        
+
         if (index == 0 && [property isEqualToString:[modelClass primaryKey]]) {
             id value = [self valueForClass:modelClass property:property resultSet:resultSet index:(int)i];
             if (value) {
@@ -247,8 +310,19 @@ static const double kTransactionTimeInterval = 1;
                     [object setValue:value forKey:property];
                 } else {
                     object = cache;
-                    [object setValue:@NO forKey:@"fault"];
+                    // Only a query that loads every persistent property can
+                    // turn a fault into a fully realized object.
+                    if (loadsAllProperties) {
+                        [object setValue:@NO forKey:@"fault"];
+                    }
                 }
+            } else {
+                // A NULL primary key means this row does not exist (the absent
+                // side of a LEFT JOIN). Keep a placeholder so the two sides of
+                // the join result stay aligned, and mark it as a fault so that
+                // it can never be saved.
+                object = [[(Class)modelClass alloc] init];
+                [object setValue:@YES forKey:@"fault"];
             }
         } else {
             if (!object) {
@@ -259,6 +333,11 @@ static const double kTransactionTimeInterval = 1;
                 withResultSet:resultSet
                         index:(int)i];
         }
+    }
+    if (object && !loadsAllProperties) {
+        // A partially loaded object must never be treated as complete,
+        // otherwise saving it would overwrite the unloaded columns with NULL.
+        [object setValue:@YES forKey:@"fault"];
     }
     return object;
 }
@@ -338,16 +417,22 @@ static const double kTransactionTimeInterval = 1;
 }
 
 - (id)valueAfterDecodingData:(NSData *)data {
-    id value = nil;
-    @try { 
-        value = [NSKeyedUnarchiver unarchiveObjectWithData:data];
+    // Must match -dataAfterEncodingObject:, which writes non-secure archives.
+    NSError *error = nil;
+    NSKeyedUnarchiver *unarchiver = [[NSKeyedUnarchiver alloc] initForReadingFromData:data error:&error];
+    if (!unarchiver) {
+        NSLog(@"DB Error: Failed to read archived data: %@", error);
+        return nil;
     }
-    @catch (NSException *exception) {
+    unarchiver.requiresSecureCoding = NO;
+    id value = nil;
+    @try {
+        value = [unarchiver decodeObjectForKey:NSKeyedArchiveRootObjectKey];
+    } @catch (NSException *exception) {
+        NSLog(@"DB Error: Failed to decode archived data: %@", exception);
         value = nil;
     }
-    @finally {
-        
-    }
+    [unarchiver finishDecoding];
     return value;
 }
 
@@ -367,7 +452,7 @@ static const double kTransactionTimeInterval = 1;
     }
     
     GYDatabaseInfo *databaseInfo = [self databaseInfoForClass:modelClass];
-    [databaseInfo.databaseQueue syncInDatabase:^(FMDatabase *db) {
+    [databaseInfo.databaseQueue inDatabase:^(FMDatabase *db) {
         FMResultSet *resultSet = [db executeQuery:sql withArgumentsInArray:arguments];
         while ([resultSet next]) {
             id objectId = [resultSet objectForColumnName:primaryKeyColumn];
@@ -390,7 +475,7 @@ static const double kTransactionTimeInterval = 1;
     }
     
     GYDatabaseInfo *databaseInfo = [self databaseInfoForClass:modelClass];
-    [databaseInfo.databaseQueue syncInDatabase:^(FMDatabase *db) {
+    [databaseInfo.databaseQueue inDatabase:^(FMDatabase *db) {
         FMResultSet *resultSet = [db executeQuery:sql withArgumentsInArray:arguments];
         if ([resultSet next]) {
             result = [resultSet objectForColumnIndex:0];
@@ -403,12 +488,20 @@ static const double kTransactionTimeInterval = 1;
     return nil;
 }
 
-- (void)saveObject:(id<GYModelObjectProtocol>)object {
+- (BOOL)saveObject:(id<GYModelObjectProtocol>)object {
     if (!object) {
         NSAssert(NO, @"object cannot be nil");
-        return;
+        return NO;
     }
-    
+    if (object.isFault) {
+        // A fault/partially loaded object does not know the values of the
+        // columns it never loaded. Saving it would write NULL over them.
+        NSLog(@"DB Error: Refusing to save fault object of class %@. Load all of its properties first.",
+              NSStringFromClass([object class]));
+        NSAssert(NO, @"Cannot save a fault object.");
+        return NO;
+    }
+
     Class<GYModelObjectProtocol> modelClass = [object class];
     BOOL hasPrimaryKey = [self isPrimaryKeyProvidedWithObject:object];
     
@@ -421,19 +514,31 @@ static const double kTransactionTimeInterval = 1;
         [arguments addObject:[self valueOfProperty:property ofObject:object]];
     }
     
+    __block BOOL success = NO;
     GYDatabaseInfo *databaseInfo = [self databaseInfoForClass:modelClass];
     if (!hasPrimaryKey) {
-        [databaseInfo.databaseQueue syncInDatabase:^(FMDatabase *db) {
-            [self recordWriteOperationForDatabaseInfo:databaseInfo];
-            [db executeUpdate:sql withArgumentsInArray:arguments];
-            [(id)object setValue:@([db lastInsertRowId]) forKey:[modelClass primaryKey]];
+        [databaseInfo.databaseQueue inDatabase:^(FMDatabase *db) {
+            success = [self executeUpdate:sql
+                     withArgumentsInArray:arguments
+                              inDatabase:db
+                                 context:@"Insert object"];
+            if (success) {
+                [self recordWriteOperationForDatabaseInfo:databaseInfo];
+                [(id)object setValue:@([db lastInsertRowId]) forKey:[modelClass primaryKey]];
+            }
         }];
     } else {
-        [databaseInfo.databaseQueue asyncInDatabase:^(FMDatabase *db) {
-            [self recordWriteOperationForDatabaseInfo:databaseInfo];
-            [db executeUpdate:sql withArgumentsInArray:arguments];
+        [databaseInfo.databaseQueue inDatabase:^(FMDatabase *db) {
+            success = [self executeUpdate:sql
+                     withArgumentsInArray:arguments
+                              inDatabase:db
+                                 context:@"Save object"];
+            if (success) {
+                [self recordWriteOperationForDatabaseInfo:databaseInfo];
+            }
         }];
     }
+    return success;
 }
 
 - (void)getSql:(NSString **)sql properties:(NSArray **)properties forClass:(Class<GYModelObjectProtocol>)modelClass withPrimaryKey:(BOOL)hasPrimaryKey {
@@ -484,14 +589,25 @@ static const double kTransactionTimeInterval = 1;
         if (!value) {
             return NO;
         }
-        NSAssert([value isKindOfClass:[NSNumber class]], @"Something is wrong");
+        if (![value isKindOfClass:[NSNumber class]]) {
+            // A non-number value cannot be compared with zero; treat it as an
+            // explicit (provided) key instead of crashing on the cast below.
+            NSLog(@"DB Warning: The primary key '%@' of class %@ is not an NSNumber (got %@). Treating it as provided.",
+                  primaryKey, NSStringFromClass([object class]), NSStringFromClass([value class]));
+            return YES;
+        }
         if ([((NSNumber *)value) isEqualToNumber:@(0)]) {
             return NO;
         } else {
             return YES;
         }
     } else {
-        NSAssert(value, @"DB Error: Auto increament is supported for interger type only");
+        if (!value) {
+            // Auto increment only exists for integer keys. A nil string/date
+            // key cannot be generated, so the row will fail its constraint.
+            NSLog(@"DB Error: The primary key '%@' of class %@ is not an integer and has no value. Auto increment is supported for integer types only.",
+                  primaryKey, NSStringFromClass([object class]));
+        }
         return YES;
     }
 }
@@ -531,11 +647,32 @@ static const double kTransactionTimeInterval = 1;
 }
 
 - (NSData *)dataAfterEncodingObject:(id<NSCoding>)object {
-    if (@available(iOS 12.0, *)) {
-        return [NSKeyedArchiver archivedDataWithRootObject:object requiringSecureCoding:YES error:nil];;
-    } else {
-        return [NSKeyedArchiver archivedDataWithRootObject:object];
+    // Archive without requiring secure coding: classes that implement NSCoding
+    // but not NSSecureCoding used to fail here, and the failure was silently
+    // stored as NULL. Decoding uses the same (non-secure) mode. The database is
+    // assumed to live inside the app sandbox and to be trusted; if a database
+    // from an untrusted source can ever be opened, use NSSecureCoding with an
+    // explicit class allowlist instead.
+    NSKeyedArchiver *archiver = [[NSKeyedArchiver alloc] initRequiringSecureCoding:NO];
+    BOOL failed = NO;
+    @try {
+        [archiver encodeObject:object forKey:NSKeyedArchiveRootObjectKey];
+    } @catch (NSException *exception) {
+        NSLog(@"DB Error: Failed to archive object of class %@: %@",
+              NSStringFromClass([(id)object class]), exception);
+        failed = YES;
     }
+    // finishEncoding must run on every path: releasing an unfinalized
+    // NSKeyedArchiver raises from dealloc, which would turn a recoverable
+    // encoding failure into a crash while the exception unwinds.
+    @try {
+        [archiver finishEncoding];
+    } @catch (NSException *exception) {
+        NSLog(@"DB Error: Failed to finish archiving object of class %@: %@",
+              NSStringFromClass([(id)object class]), exception);
+        failed = YES;
+    }
+    return failed ? nil : archiver.encodedData;
 }
 
 - (void)deleteClass:(Class<GYModelObjectProtocol>)modelClass
@@ -549,30 +686,68 @@ static const double kTransactionTimeInterval = 1;
     }
     
     GYDatabaseInfo *databaseInfo = [self databaseInfoForClass:modelClass];
-    [databaseInfo.databaseQueue asyncInDatabase:^(FMDatabase *db) {
-        [self recordWriteOperationForDatabaseInfo:databaseInfo];
-        [db executeUpdate:sql withArgumentsInArray:arguments];
+    [databaseInfo.databaseQueue inDatabase:^(FMDatabase *db) {
+        BOOL success = [self executeUpdate:sql
+                       withArgumentsInArray:arguments
+                                inDatabase:db
+                                   context:@"Delete objects"];
+        if (success) {
+            [self recordWriteOperationForDatabaseInfo:databaseInfo];
+        }
     }];
 }
 
-- (void)updateClass:(Class<GYModelObjectProtocol>)modelClass
-                set:(NSDictionary *)set
-              where:(NSString *)where
-          arguments:(NSArray *)arguments {
-    NSAssert([set count], @"DB Error: Argument 'set' should not be nil.");
-    
+- (NSInteger)updateClass:(Class<GYModelObjectProtocol>)modelClass
+                     set:(NSDictionary *)set
+                   where:(NSString *)where
+               arguments:(NSArray *)arguments {
+    if (!set.count) {
+        // An empty set would build "UPDATE table SET" and fail in SQLite with a
+        // syntax error that says nothing about the caller's mistake.
+        NSLog(@"DB Error: Argument 'set' should not be empty.");
+        NSAssert(NO, @"DB Error: Argument 'set' should not be empty.");
+        return -1;
+    }
+
+    NSMutableDictionary *effectiveSet = [set mutableCopy];
+    NSString *primaryKey = [modelClass primaryKey];
+    if (primaryKey && [effectiveSet objectForKey:primaryKey]) {
+        // Changing the primary key would leave the cache keyed by the old value
+        // and can create a second instance for the same row. Strip it instead
+        // of failing: callers often pass whole model dictionaries.
+        NSLog(@"DB Warning: The primary key '%@' of class %@ cannot be updated. Ignoring it.",
+              primaryKey, NSStringFromClass(modelClass));
+        [effectiveSet removeObjectForKey:primaryKey];
+        if (!effectiveSet.count) {
+            // Nothing left to update. Report it as a failed update rather than
+            // as "no row matched", so the caller does not drop its cache entry.
+            return -1;
+        }
+    }
+
     NSMutableString *setSql = [[NSMutableString alloc] initWithString:@"SET "];
     NSMutableArray *values = [[NSMutableArray alloc] init];
     id<GYModelObjectProtocol> modelObject = [[(Class)modelClass alloc] init];
-    NSArray *allKeys = set.allKeys;
+    NSArray *allKeys = effectiveSet.allKeys;
     NSUInteger count = [allKeys count];
     for (NSUInteger i = 0; i < count; ++i) {
         if (i) {
             [setSql appendString:@","];
         }
         NSString *key = [allKeys objectAtIndex:i];
+        id value = [effectiveSet objectForKey:key];
         [setSql appendFormat:@"%@=?", [GYDCUtilities columnForClass:modelClass property:key]];
-        [(id)modelObject setValue:[set objectForKey:key] forKey:key];
+        if (value == [NSNull null]) {
+            GYPropertyType propertyType = [[[modelClass propertyTypes] objectForKey:key] unsignedIntegerValue];
+            if ([GYDCUtilities isScalarPropertyType:propertyType]) {
+                // A scalar property cannot be set to nil through KVC. Bind SQL
+                // NULL and leave the throwaway object's default (zero) alone.
+                [values addObject:[NSNull null]];
+                continue;
+            }
+            value = nil;
+        }
+        [(id)modelObject setValue:value forKey:key];
         [values addObject:[self valueOfProperty:key ofObject:modelObject]];
     }
     
@@ -582,11 +757,19 @@ static const double kTransactionTimeInterval = 1;
     }
     [values addObjectsFromArray:arguments];
     
+    __block NSInteger affectedRows = -1;
     GYDatabaseInfo *databaseInfo = [self databaseInfoForClass:modelClass];
-    [databaseInfo.databaseQueue asyncInDatabase:^(FMDatabase *db) {
-        [self recordWriteOperationForDatabaseInfo:databaseInfo];
-        [db executeUpdate:sql withArgumentsInArray:values];
+    [databaseInfo.databaseQueue inDatabase:^(FMDatabase *db) {
+        BOOL success = [self executeUpdate:sql
+                       withArgumentsInArray:values
+                                inDatabase:db
+                                   context:@"Update objects"];
+        if (success) {
+            [self recordWriteOperationForDatabaseInfo:databaseInfo];
+            affectedRows = (NSInteger)[db changes];
+        }
     }];
+    return affectedRows;
 }
 
 - (void)recordWriteOperationForDatabaseInfo:(GYDatabaseInfo *)databaseInfo {
@@ -596,27 +779,106 @@ static const double kTransactionTimeInterval = 1;
     ++databaseInfo.writeCount;
 }
 
+- (BOOL)executeUpdate:(NSString *)sql
+   withArgumentsInArray:(NSArray *)arguments
+           inDatabase:(FMDatabase *)db
+              context:(NSString *)context {
+    BOOL success = [db executeUpdate:sql withArgumentsInArray:arguments];
+    if (!success) {
+        NSLog(@"DB Error: %@ failed (SQL: %@), error: %@",
+              context, sql, [db lastErrorMessage]);
+    }
+    return success;
+}
+
 - (void)beginTransactionForDbName:(NSString *)dbName {
     GYDatabaseInfo *databaseInfo = [self databaseInfoForDbName:dbName];
-    [databaseInfo.databaseQueue syncInDatabase:^(FMDatabase *db) {
+    [databaseInfo.databaseQueue inDatabase:^(FMDatabase *db) {
+        if (databaseInfo.transactionDepth > 0) {
+            // SQLite has no nested transactions. Keep the outer transaction
+            // open and only count the nesting, so an inner commit cannot
+            // commit (or an inner begin cannot split) the outer transaction.
+            ++databaseInfo.transactionDepth;
+            return;
+        }
+
+        databaseInfo.transactionDepth = 1;
+        databaseInfo.inExplicitTransaction = YES;
+        databaseInfo.needsRollback = NO;
         if (databaseInfo.timer) {
             dispatch_suspend(databaseInfo.timer);
+            databaseInfo.timerSuspended = YES;
             [db commit];
             databaseInfo.needCommitTransaction = NO;
         }
-        
+
         [db beginTransaction];
     }];
 }
 
-- (void)commitTransactionForDbName:(NSString *)dbName {
+- (BOOL)commitTransactionForDbName:(NSString *)dbName {
+    __block BOOL rolledBack = NO;
     GYDatabaseInfo *databaseInfo = [self databaseInfoForDbName:dbName];
-    [databaseInfo.databaseQueue syncInDatabase:^(FMDatabase *db) {
-        [db commit];
-        
+    [databaseInfo.databaseQueue inDatabase:^(FMDatabase *db) {
+        if (databaseInfo.transactionDepth == 0) {
+            NSLog(@"DB Log: Ignoring unbalanced commit on database '%@'.", dbName);
+            return;
+        }
+        if (databaseInfo.transactionDepth > 1) {
+            --databaseInfo.transactionDepth;
+            return;
+        }
+
+        databaseInfo.transactionDepth = 0;
+        databaseInfo.inExplicitTransaction = NO;
+        databaseInfo.needCommitTransaction = NO;
+
+        if (databaseInfo.needsRollback) {
+            // A nested block failed but the outer block caught the exception
+            // and tried to commit; the whole transaction must be discarded.
+            NSLog(@"DB Log: Rolling back transaction on database '%@' because a nested block failed.", dbName);
+            [db rollback];
+            rolledBack = YES;
+        } else {
+            [db commit];
+        }
+        databaseInfo.needsRollback = NO;
+
         if (databaseInfo.timer) {
             [db beginTransaction];
             dispatch_resume(databaseInfo.timer);
+            databaseInfo.timerSuspended = NO;
+        }
+    }];
+    return rolledBack;
+}
+
+- (void)rollbackTransactionForDbName:(NSString *)dbName {
+    GYDatabaseInfo *databaseInfo = [self databaseInfoForDbName:dbName];
+    [databaseInfo.databaseQueue inDatabase:^(FMDatabase *db) {
+        if (databaseInfo.transactionDepth == 0) {
+            NSLog(@"DB Log: Ignoring unbalanced rollback on database '%@'.", dbName);
+            return;
+        }
+        if (databaseInfo.transactionDepth > 1) {
+            // No savepoints: the inner part cannot be undone on its own, so
+            // flag the whole transaction for rollback by the outermost block.
+            --databaseInfo.transactionDepth;
+            databaseInfo.needsRollback = YES;
+            return;
+        }
+
+        databaseInfo.transactionDepth = 0;
+        databaseInfo.inExplicitTransaction = NO;
+        databaseInfo.needsRollback = NO;
+        databaseInfo.needCommitTransaction = NO;
+
+        [db rollback];
+
+        if (databaseInfo.timer) {
+            [db beginTransaction];
+            dispatch_resume(databaseInfo.timer);
+            databaseInfo.timerSuspended = NO;
         }
     }];
 }
@@ -627,13 +889,25 @@ static const double kTransactionTimeInterval = 1;
         databaseInfos = _databaseInfos.allValues;
     }
     for (GYDatabaseInfo *databaseInfo in databaseInfos) {
-        [databaseInfo.databaseQueue syncInDatabase:^(FMDatabase *db) {
+        [databaseInfo.databaseQueue inDatabase:^(FMDatabase *db) {
+            if (databaseInfo.transactionDepth > 0) {
+                // VACUUM cannot run inside a transaction, and committing here
+                // would break the atomicity of a user's inTransaction: block.
+                NSLog(@"DB Log: Skipping VACUUM on database '%@' because a transaction is open.",
+                      databaseInfo.dbName);
+                return;
+            }
             if (databaseInfo.timer) {
                 dispatch_suspend(databaseInfo.timer);
+                databaseInfo.timerSuspended = YES;
                 [db commit];
                 databaseInfo.needCommitTransaction = NO;
             }
-            [db executeStatements:@"VACUUM"];
+            BOOL success = [db executeStatements:@"VACUUM"];
+            if (!success) {
+                NSLog(@"DB Error: VACUUM failed on database '%@': %@",
+                      databaseInfo.dbName, [db lastErrorMessage]);
+            }
             if (databaseInfo.timer) {
                 [db beginTransaction];
                 dispatch_resume(databaseInfo.timer);
@@ -642,59 +916,164 @@ static const double kTransactionTimeInterval = 1;
     }
 }
 
-- (void)synchronizeDB:(NSString *)dbName {
+- (BOOL)synchronizeDB:(NSString *)dbName {
+    GYDatabaseInfo *databaseInfo = nil;
     @synchronized(_databaseInfos) {
-        GYDatabaseInfo *databaseInfo = [_databaseInfos objectForKey:dbName];
-        [databaseInfo.databaseQueue syncInDatabase:^(FMDatabase *db) {
-            if (databaseInfo.timer) {
-                dispatch_source_cancel(databaseInfo.timer);
-                databaseInfo.timer = nil;
-                [db commit];
+        databaseInfo = [_databaseInfos objectForKey:dbName];
+    }
+    if (!databaseInfo) {
+        return YES;
+    }
+
+    // Do the I/O without holding _databaseInfos: committing a large transaction
+    // or running ANALYZE can take a while and would block every other database.
+    __block BOOL synchronized = YES;
+    [databaseInfo.databaseQueue inDatabase:^(FMDatabase *db) {
+        if (databaseInfo.transactionDepth > 0) {
+            // Reentrant call from inside an inTransaction: block (e.g. a
+            // background notification posted on the same thread). Committing
+            // here would break the transaction's atomicity, so leave both
+            // the database and its timer untouched.
+            NSLog(@"DB Log: Deferring synchronization of database '%@' because a transaction is open.",
+                  dbName);
+            synchronized = NO;
+            return;
+        }
+        if (databaseInfo.timer) {
+            if (databaseInfo.timerSuspended) {
+                // A suspended dispatch source must be resumed before it is
+                // released, otherwise it leaks.
+                dispatch_resume(databaseInfo.timer);
+                databaseInfo.timerSuspended = NO;
             }
-            if (databaseInfo.writeCount >= 500) {
-                [db executeStatements:@"ANALYZE"];
-                databaseInfo.writeCount = 0;
+            dispatch_source_cancel(databaseInfo.timer);
+            databaseInfo.timer = nil;
+            [db commit];
+        }
+        if (databaseInfo.writeCount >= 500) {
+            if (![db executeStatements:@"ANALYZE"]) {
+                NSLog(@"DB Error: ANALYZE failed on database '%@': %@",
+                      dbName, [db lastErrorMessage]);
             }
-        }];
+            databaseInfo.writeCount = 0;
+        }
+    }];
+    if (!synchronized) {
+        return NO;
+    }
+
+    // Do not hold _databaseInfos across the commit above, but do hold it while
+    // closing: -databaseInfoForDbName: recreates the auto transaction under the
+    // same lock, so a transaction cannot start between this check and the close
+    // (SQLite would roll an open transaction back when the connection closes,
+    // silently discarding a write that has already returned success).
+    @synchronized(_databaseInfos) {
+        if (databaseInfo.timer || databaseInfo.transactionDepth > 0 ||
+            databaseInfo.inExplicitTransaction) {
+            NSLog(@"DB Log: Skipping close of database '%@' because it was used again during synchronization.",
+                  dbName);
+            return NO;
+        }
         @synchronized(databaseInfo.updatedTables) {
             [databaseInfo.databaseQueue close];
             [databaseInfo.updatedTables removeAllObjects];
         }
-        
-        [self.writeCounts setObject:@(databaseInfo.writeCount) forKey:dbName];
-        NSData *data = [NSPropertyListSerialization dataWithPropertyList:self.writeCounts
-                                                                  format:NSPropertyListBinaryFormat_v1_0
-                                                                 options:0
-                                                                   error:nil];
-        [data writeToFile:[GYDBRunner pathForAnalyzeStatistics] atomically:YES];
     }
+    // The next inDatabase: opens a fresh FMDatabase, so statement caching has
+    // to be enabled again on that connection.
+    databaseInfo.needsStatementCacheSetup = YES;
+
+    NSDictionary *writeCounts = nil;
+    @synchronized(_databaseInfos) {
+        [self.writeCounts setObject:@(databaseInfo.writeCount) forKey:dbName];
+        writeCounts = [self.writeCounts copy];
+    }
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:writeCounts
+                                                              format:NSPropertyListBinaryFormat_v1_0
+                                                             options:0
+                                                               error:nil];
+    [data writeToFile:[GYDBRunner pathForAnalyzeStatistics] atomically:YES];
+    return YES;
 }
 
 #pragma mark - Data Definition
 
 - (GYDatabaseInfo *)databaseInfoForClass:(Class<GYModelObjectProtocol>)modelClass {
     GYDatabaseInfo *databaseInfo = [self databaseInfoForDbName:[modelClass dbName]];
-    
+    NSString *tableName = [modelClass tableName];
+    if (!tableName.length) {
+        NSLog(@"DB Error: Class %@ returned no table name.", NSStringFromClass(modelClass));
+        NSAssert(NO, @"Table name cannot be nil.");
+        // Returning nil makes every caller's inDatabase: a no-op instead of
+        // running SQL built from an unusable identifier.
+        return nil;
+    }
+
     @synchronized(databaseInfo.updatedTables) {
-        if (![databaseInfo.updatedTables containsObject:[modelClass tableName]]) {
-            if ([self isTable:[modelClass tableName] existsWithDatabaseQueue:databaseInfo.databaseQueue]) {
+        if (![databaseInfo.updatedTables containsObject:tableName]) {
+            // Table and column names are interpolated into SQL; reject anything
+            // that could change the statement instead of binding it.
+            if (![self canUseSchemaIdentifiersForClass:modelClass]) {
+                // Remember the failure so schema work and the log happen once,
+                // and return nil so callers do not run SQL with it either.
+                [databaseInfo.updatedTables addObject:tableName];
+                return nil;
+            }
+            if ([self isTable:tableName existsWithDatabaseQueue:databaseInfo.databaseQueue]) {
                 [self updateTableSchemaForClass:modelClass databaseQueue:databaseInfo.databaseQueue];
                 [self updateIndicesForClass:modelClass databaseQueue:databaseInfo.databaseQueue];
             } else {
                 [self createTableForClass:modelClass databaseQueue:databaseInfo.databaseQueue];
                 [self createIndicesForClass:modelClass databaseQueue:databaseInfo.databaseQueue];
             }
-            [databaseInfo.updatedTables addObject:[modelClass tableName]];
+            [databaseInfo.updatedTables addObject:tableName];
         }
     }
-    
+
     return databaseInfo;
+}
+
+- (BOOL)canUseSchemaIdentifiersForClass:(Class<GYModelObjectProtocol>)modelClass {
+    NSString *tableName = [modelClass tableName];
+    if (![self isValidSQLIdentifier:tableName]) {
+        NSLog(@"DB Error: Invalid table name '%@' for class %@. Only letters, digits and underscores are allowed.",
+              tableName, NSStringFromClass(modelClass));
+        NSAssert(NO, @"Invalid table name '%@' of class %@", tableName, NSStringFromClass(modelClass));
+        return NO;
+    }
+    for (NSString *column in [GYDCUtilities allColumnsForClass:modelClass]) {
+        if (![self isValidSQLIdentifier:column]) {
+            NSLog(@"DB Error: Invalid column name '%@' for class %@ (table '%@'). Only letters, digits and underscores are allowed.",
+                  column, NSStringFromClass(modelClass), tableName);
+            NSAssert(NO, @"Invalid column name '%@' of class %@", column, NSStringFromClass(modelClass));
+            return NO;
+        }
+    }
+    return YES;
+}
+
+- (BOOL)isValidSQLIdentifier:(NSString *)identifier {
+    if (!identifier.length) {
+        return NO;
+    }
+    // A bare SQLite identifier cannot start with a digit.
+    unichar firstCharacter = [identifier characterAtIndex:0];
+    if (firstCharacter >= '0' && firstCharacter <= '9') {
+        return NO;
+    }
+    static NSCharacterSet *invalidCharacters;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        invalidCharacters = [[NSCharacterSet characterSetWithCharactersInString:
+                              @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"] invertedSet];
+    });
+    return [identifier rangeOfCharacterFromSet:invalidCharacters].location == NSNotFound;
 }
 
 - (BOOL)isTable:(NSString *)tableName existsWithDatabaseQueue:(FMDatabaseQueue *)databaseQueue {
     __block BOOL result = NO;
     NSString *sql = @"SELECT tbl_name FROM sqlite_master WHERE type='table' AND tbl_name=?";
-    [databaseQueue syncInDatabase:^(FMDatabase *db) {
+    [databaseQueue inDatabase:^(FMDatabase *db) {
         FMResultSet *resultSet = [db executeQuery:sql withArgumentsInArray:@[ tableName ]];
         if ([resultSet next]) {
             result = YES;
@@ -713,38 +1092,50 @@ static const double kTransactionTimeInterval = 1;
         NSAssert([modelClass primaryKey] ? existingColumns.count == columns.count - 1 : existingColumns.count == columns.count,
                  @"Cannot ALTER virtual table.");
         return;
-    } else {
-        NSAssert(existingColumns.count <= columns.count,
-                 @"DB Error: There are %lu columns existing in table '%@' and %lu columns are expected.",
-                 ((unsigned long)[existingColumns count]),
-                 [modelClass tableName],
-                 ((unsigned long)[columns count]));
     }
     
+    NSMutableArray *unmappedColumns = [[NSMutableArray alloc] init];
     for (NSString *existingColumn in existingColumns) {
         if (![columns containsObject:existingColumn]) {
-            NSAssert(0, @"DB Error: No mapping for existing column '%@'", existingColumn);
+            [unmappedColumns addObject:existingColumn];
         }
     }
+    if (unmappedColumns.count) {
+        // Removing a persistent property is not supported; the column stays in
+        // the table. Queries select explicit columns, so the leftover column is
+        // ignored instead of shifting the column-to-property mapping.
+        NSLog(@"DB Warning: Column(s) %@ in table '%@' do not map to any property and will be ignored. Removing properties is not supported by migration.",
+              [unmappedColumns componentsJoinedByString:@", "],
+              [modelClass tableName]);
+        NSAssert(NO, @"DB Error: No mapping for existing column(s) %@ in table '%@'",
+                 [unmappedColumns componentsJoinedByString:@", "],
+                 [modelClass tableName]);
+    }
     
-    if ([existingColumns count] < [columns count]) {
-        for (NSString *column in columns) {
-            if (![existingColumns containsObject:column]) {
-                NSString *sql = [NSString stringWithFormat:@"ALTER TABLE %@ ADD COLUMN %@",
-                                 [modelClass tableName],
-                                 [self columnDefinitionForClass:modelClass property:[GYDCUtilities propertyForClass:modelClass column:column]]];
-                [databaseQueue asyncInDatabase:^(FMDatabase *db) {
-                    [db executeUpdate:sql];
-                }];
-                NSLog(@"DB Log: Add column '%@' for table '%@'.", column, [modelClass tableName]);
-            }
+    // Compare column sets, not counts: removing one property and adding another
+    // keeps the count equal, but the new column still has to be created.
+    for (NSString *column in columns) {
+        if (![existingColumns containsObject:column]) {
+            NSString *property = [GYDCUtilities propertyForClass:modelClass column:column];
+            NSString *sql = [NSString stringWithFormat:@"ALTER TABLE %@ ADD COLUMN %@",
+                             [modelClass tableName],
+                             [self columnDefinitionForClass:modelClass property:property]];
+            [databaseQueue inDatabase:^(FMDatabase *db) {
+                BOOL success = [self executeUpdate:sql
+                               withArgumentsInArray:nil
+                                        inDatabase:db
+                                           context:[NSString stringWithFormat:@"Add column '%@' to table '%@'", column, [modelClass tableName]]];
+                if (success) {
+                    NSLog(@"DB Log: Add column '%@' for table '%@'.", column, [modelClass tableName]);
+                }
+            }];
         }
     }
 }
 
 - (NSArray *)columnsForTable:(NSString *)tableName databaseQueue:(FMDatabaseQueue *)databaseQueue {
     NSMutableArray *columns = [[NSMutableArray alloc] init];
-    [databaseQueue syncInDatabase:^(FMDatabase *db) {
+    [databaseQueue inDatabase:^(FMDatabase *db) {
         FMResultSet *resultSet = [db executeQuery:[NSString stringWithFormat:@"PRAGMA table_info(%@)", tableName]];
         while ([resultSet next]) {
             [columns addObject:[resultSet stringForColumn:@"name"]];
@@ -769,15 +1160,26 @@ static const double kTransactionTimeInterval = 1;
         }
     }
     
+    // Only drop indices created by GYDataCenter, which names them
+    // "<tableName>_<property>_...". An index created by the host app (or by a
+    // migration script) on this table must not be removed behind its back.
+    NSString *ownedIndexPrefix = [NSString stringWithFormat:@"%@_", [modelClass tableName]];
     for (NSString *indexName in existingIndices) {
-        [self dropIndex:indexName databaseQueue:databaseQueue];
+        if ([indexName hasPrefix:ownedIndexPrefix]) {
+            NSLog(@"DB Log: Dropping index '%@' of table '%@' because it is no longer declared by the model.",
+                  indexName, [modelClass tableName]);
+            [self dropIndex:indexName databaseQueue:databaseQueue];
+        } else {
+            NSLog(@"DB Warning: Index '%@' on table '%@' was not created by GYDataCenter and is left untouched.",
+                  indexName, [modelClass tableName]);
+        }
     }
 }
 
 - (NSMutableSet *)indicesForTable:(NSString *)tableName databaseQueue:(FMDatabaseQueue *)databaseQueue {
     NSMutableSet *indices = [[NSMutableSet alloc] init];
     NSString *sql = [[NSString alloc] initWithFormat:@"PRAGMA index_list(%@)", tableName];
-    [databaseQueue syncInDatabase:^(FMDatabase *db) {
+    [databaseQueue inDatabase:^(FMDatabase *db) {
         FMResultSet *resultSet = [db executeQuery:sql];
         while ([resultSet next]) {
             NSString *indexName = [resultSet stringForColumn:@"name"];
@@ -790,9 +1192,12 @@ static const double kTransactionTimeInterval = 1;
 }
 
 - (void)dropIndex:(NSString *)indexName databaseQueue:(FMDatabaseQueue *)databaseQueue {
-    [databaseQueue asyncInDatabase:^(FMDatabase *db) {
+    [databaseQueue inDatabase:^(FMDatabase *db) {
         NSString *sql = [[NSString alloc] initWithFormat:@"DROP INDEX %@", indexName];
-        [db executeUpdate:sql];
+        [self executeUpdate:sql
+        withArgumentsInArray:nil
+                 inDatabase:db
+                    context:[NSString stringWithFormat:@"Drop index '%@'", indexName]];
     }];
 }
 
@@ -805,11 +1210,16 @@ static const double kTransactionTimeInterval = 1;
         sql = [self sqlForCreateTableForClass:modelClass];
     }
     
-    [databaseQueue asyncInDatabase:^(FMDatabase *db) {
-        [db executeUpdate:sql];
-        NSLog(@"DB Log: Create table '%@' for database %@.",
-              [modelClass tableName],
-              [modelClass dbName]);
+    [databaseQueue inDatabase:^(FMDatabase *db) {
+        BOOL success = [self executeUpdate:sql
+                       withArgumentsInArray:nil
+                                inDatabase:db
+                                   context:[NSString stringWithFormat:@"Create table '%@'", [modelClass tableName]]];
+        if (success) {
+            NSLog(@"DB Log: Create table '%@' for database %@.",
+                  [modelClass tableName],
+                  [modelClass dbName]);
+        }
     }];
 }
 
@@ -909,11 +1319,22 @@ static const double kTransactionTimeInterval = 1;
         NSDictionary *defaultValues = [modelClass defaultValues];
         id defaultValue = [defaultValues objectForKey:property];
         if (defaultValue) {
-            NSAssert(![property isEqualToString:[modelClass primaryKey]], @"DB Error: Primary key cannot has default value.");
-            if ([defaultValue isKindOfClass:[NSString class]]) {
-                [definition appendFormat:@" DEFAULT '%@'", defaultValue];
-            } else {
+            if ([property isEqualToString:[modelClass primaryKey]]) {
+                // AUTOINCREMENT / rowid columns take their value from SQLite.
+                NSLog(@"DB Warning: Ignoring the default value of primary key '%@' of class %@.",
+                      property, NSStringFromClass(modelClass));
+            } else if (defaultValue == [NSNull null]) {
+                // SQL NULL is already the implicit default.
+            } else if ([defaultValue isKindOfClass:[NSString class]]) {
+                // A literal apostrophe would terminate the SQL string and turn
+                // the rest of the default value into SQL.
+                NSString *escapedDefaultValue = [(NSString *)defaultValue stringByReplacingOccurrencesOfString:@"'" withString:@"''"];
+                [definition appendFormat:@" DEFAULT '%@'", escapedDefaultValue];
+            } else if ([defaultValue isKindOfClass:[NSNumber class]]) {
                 [definition appendFormat:@" DEFAULT %@", defaultValue];
+            } else {
+                NSLog(@"DB Warning: Ignoring the default value of property '%@' of class %@: only NSNumber, NSString and NSNull are supported, got %@.",
+                      property, NSStringFromClass(modelClass), NSStringFromClass([defaultValue class]));
             }
         }
     }
@@ -940,10 +1361,24 @@ static const double kTransactionTimeInterval = 1;
 - (void)createIndexForClass:(Class<GYModelObjectProtocol>)modelClass
                  Properties:(NSArray *)properties
               databaseQueue:(FMDatabaseQueue *)databaseQueue {
-    [databaseQueue asyncInDatabase:^(FMDatabase *db) {
+    // Index names and columns are interpolated into SQL; validate them like
+    // table and column names.
+    for (id property in properties) {
+        if (![property isKindOfClass:[NSString class]] || ![self isValidSQLIdentifier:property]) {
+            NSLog(@"DB Error: Invalid index property '%@' of class %@.", property, NSStringFromClass(modelClass));
+            NSAssert(NO, @"Invalid index property '%@' of class %@", property, NSStringFromClass(modelClass));
+            return;
+        }
+    }
+    [databaseQueue inDatabase:^(FMDatabase *db) {
         NSMutableString *columns = [[NSMutableString alloc] init];
         for (NSUInteger i = 0; i < [properties count]; ++i) {
             NSString *column = [GYDCUtilities columnForClass:modelClass property:[properties objectAtIndex:i]];
+            if (!column || ![self isValidSQLIdentifier:column]) {
+                NSLog(@"DB Error: Invalid index column '%@' of class %@.", column, NSStringFromClass(modelClass));
+                NSAssert(NO, @"Invalid index column '%@' of class %@", column, NSStringFromClass(modelClass));
+                return;
+            }
             if (i) {
                 [columns appendFormat:@",%@", column];
             } else {
@@ -951,7 +1386,10 @@ static const double kTransactionTimeInterval = 1;
             }
         }
         NSString *sql = [[NSString alloc] initWithFormat:@"CREATE INDEX IF NOT EXISTS %@ ON %@ (%@)", [self indexNameForTable:[modelClass tableName] properties:properties], [modelClass tableName], columns];
-        [db executeUpdate:sql];
+        [self executeUpdate:sql
+        withArgumentsInArray:nil
+                 inDatabase:db
+                    context:[NSString stringWithFormat:@"Create index '%@'", [self indexNameForTable:[modelClass tableName] properties:properties]]];
     }];
 }
 
@@ -1005,21 +1443,32 @@ static const double kTransactionTimeInterval = 1;
 #pragma mark - Utilities
 
 - (GYDatabaseInfo *)databaseInfoForDbName:(NSString *)dbName {
+    GYDatabaseInfo *databaseInfo = nil;
+    BOOL needsStatementCacheSetup = NO;
     @synchronized(_databaseInfos) {
-        GYDatabaseInfo *databaseInfo = [_databaseInfos objectForKey:dbName];
+        databaseInfo = [_databaseInfos objectForKey:dbName];
         if (!databaseInfo) {
             databaseInfo = [[GYDatabaseInfo alloc] init];
+            databaseInfo.dbName = dbName;
             databaseInfo.writeCount = [[self.writeCounts objectForKey:dbName] integerValue];
             databaseInfo.databaseQueue = [FMDatabaseQueue databaseQueueWithPath:[self pathForDbName:dbName]];
-            [databaseInfo.databaseQueue setDatabaseQueueSpecific];
-            [databaseInfo.databaseQueue setShouldCacheStatements:YES];
+            databaseInfo.commitQueue = dispatch_queue_create([[NSString stringWithFormat:@"GYDataCenter.commit.%@", dbName] UTF8String], NULL);
+            databaseInfo.needsStatementCacheSetup = YES;
             [_databaseInfos setObject:databaseInfo forKey:dbName];
         }
         if (kAutoTransaction && !databaseInfo.timer) {
             [self autoTransactionForDatabaseInfo:databaseInfo];
         }
-        return databaseInfo;
+        needsStatementCacheSetup = databaseInfo.needsStatementCacheSetup;
+        databaseInfo.needsStatementCacheSetup = NO;
     }
+    if (needsStatementCacheSetup) {
+        // Outside the lock: inDatabase: may wait for the database queue.
+        [databaseInfo.databaseQueue inDatabase:^(FMDatabase *db) {
+            [db setShouldCacheStatements:YES];
+        }];
+    }
+    return databaseInfo;
 }
 
 - (NSString *)pathForDbName:(NSString *)dbName {
@@ -1029,9 +1478,10 @@ static const double kTransactionTimeInterval = 1;
 }
 
 - (void)autoTransactionForDatabaseInfo:(GYDatabaseInfo *)databaseInfo {
-    databaseInfo.timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, [databaseInfo.databaseQueue getQueue]);
+    databaseInfo.timerSuspended = NO;
+    databaseInfo.timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, databaseInfo.commitQueue);
     if (databaseInfo.timer) {
-        [databaseInfo.databaseQueue asyncInDatabase:^(FMDatabase *db) {
+        [databaseInfo.databaseQueue inDatabase:^(FMDatabase *db) {
             [db beginTransaction];
         }];
         dispatch_source_set_timer(databaseInfo.timer,
@@ -1039,13 +1489,16 @@ static const double kTransactionTimeInterval = 1;
                                   kTransactionTimeInterval * NSEC_PER_SEC,
                                   NSEC_PER_MSEC);
         dispatch_source_set_event_handler(databaseInfo.timer, ^{
-            if (databaseInfo.needCommitTransaction) {
-                [databaseInfo.databaseQueue syncInDatabase:^(FMDatabase *db) {
-                    [db commit];
-                    [db beginTransaction];
-                }];
+            // The decision and the commit both happen inside the database queue,
+            // so they are serialized with begin/commitTransactionForDbName:.
+            [databaseInfo.databaseQueue inDatabase:^(FMDatabase *db) {
+                if (databaseInfo.inExplicitTransaction || !databaseInfo.needCommitTransaction) {
+                    return;
+                }
+                [db commit];
+                [db beginTransaction];
                 databaseInfo.needCommitTransaction = NO;
-            }
+            }];
         });
         dispatch_resume(databaseInfo.timer);
     }

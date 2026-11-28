@@ -163,7 +163,10 @@
  *
  * @param primaryKey Primary key value of the model object that you want to update.
  *
- * @return A new updated object.
+ * @return The updated object. When the object is already cached, this is the
+ *         cached instance itself (updated in place), not a copy. Returns nil if
+ *         the row does not exist or the update failed. The primary key cannot
+ *         be updated.
  *
  */
 
@@ -188,7 +191,17 @@
                 where:(NSString *)where
             arguments:(NSArray *)arguments;
 
-- (void)inTransaction:(dispatch_block_t)block
+/**
+ * Runs block inside a single transaction. Nested calls are flattened into the
+ * outermost transaction. If any nested block throws and the exception is
+ * caught before the outermost block returns, the whole transaction is rolled
+ * back and the cache for the database is invalidated.
+ *
+ * @return YES if the transaction was committed; NO if it was rolled back
+ *         because a nested block failed (the exception may have been swallowed
+ *         by an outer block).
+ */
+- (BOOL)inTransaction:(dispatch_block_t)block
                dbName:(NSString *)dbName;
 
 - (void)vacuumAllDBs;

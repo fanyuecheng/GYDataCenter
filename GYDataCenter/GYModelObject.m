@@ -13,6 +13,10 @@
 #import "GYReflection.h"
 #import <objc/runtime.h>
 
+// Storage for relationship values, shared by the dynamic accessors and
+// -copyWithZone:. Declared before both so it is visible throughout the file.
+static const void * const kRelationshipValuesKey = &kRelationshipValuesKey;
+
 @implementation GYModelObject
 
 @synthesize cacheHit = _cacheHit;
@@ -46,12 +50,69 @@
 - (id)copyWithZone:(NSZone *)zone {
     Class modelClass = [self class];
     GYModelObject *object = [[modelClass alloc] init];
-    
-    NSArray *persistentProperties = [modelClass persistentProperties];
-    for (NSString *property in persistentProperties) {
-        [object setValue:[self valueForKey:property] forKey:property];
+
+    static NSSet *transientProperties;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        // State that belongs to this particular instance, not to its values.
+        transientProperties = [NSSet setWithObjects:@"cacheHit", @"saving", @"deleted", nil];
+    });
+
+    NSSet *relationshipProperties = [modelClass relationshipProperties];
+    NSMutableSet *copiedProperties = [[NSMutableSet alloc] init];
+    for (Class currentClass = modelClass;
+         currentClass && currentClass != [GYModelObject class];
+         currentClass = class_getSuperclass(currentClass)) {
+        unsigned int propertyCount = 0;
+        objc_property_t *properties = class_copyPropertyList(currentClass, &propertyCount);
+        for (unsigned int i = 0; i < propertyCount; ++i) {
+            NSString *property = [NSString stringWithUTF8String:property_getName(properties[i])];
+            if (!property.length ||
+                [copiedProperties containsObject:property] ||
+                [transientProperties containsObject:property]) {
+                continue;
+            }
+            [copiedProperties addObject:property];
+
+            if ([relationshipProperties containsObject:property]) {
+                // Relationships are copied as raw stored values below. Going
+                // through the accessor here would realize every fault and issue
+                // one query per relationship.
+                continue;
+            }
+
+            const char *attributes = property_getAttributes(properties[i]);
+            NSArray *attributeComponents = attributes ? [@(attributes) componentsSeparatedByString:@","] : nil;
+            if ([attributeComponents containsObject:@"R"]) {
+                // A readonly property with a synthesized ivar is still writable
+                // through KVC (it writes the ivar directly), and immutable
+                // models commonly expose readonly properties. Only a computed
+                // property, which has no storage, must be skipped.
+                NSString *underscoreName = [@"_" stringByAppendingString:property];
+                if (!class_getInstanceVariable(currentClass, underscoreName.UTF8String) &&
+                    !class_getInstanceVariable(currentClass, property.UTF8String)) {
+                    continue;
+                }
+            }
+            [object setValue:[self valueForKey:property] forKey:property];
+        }
+        free(properties);
     }
-    
+
+    @synchronized (self) {
+        NSMutableDictionary *relationshipValues = objc_getAssociatedObject(self, kRelationshipValuesKey);
+        if (relationshipValues) {
+            objc_setAssociatedObject(object, kRelationshipValuesKey,
+                                     [relationshipValues mutableCopy], OBJC_ASSOCIATION_RETAIN);
+        }
+    }
+
+    // A copy of a fault is still a fault: it does not know the columns it never
+    // loaded, so saving it would overwrite them with NULL.
+    if (self.isFault) {
+        [(id)object setValue:@YES forKey:@"fault"];
+    }
+
     return object;
 }
 
@@ -84,6 +145,14 @@
         result = [[NSMutableDictionary alloc] initWithCapacity:properties.count];
         for (NSString *property in properties) {
             GYPropertyType type = [GYDCUtilities propertyTypeOfClass:self propertyName:property];
+            if (type == GYPropertyTypeUndefined) {
+                // Fail loudly in development instead of building a table column
+                // (or a KVC access) for a property that does not exist. A real
+                // NSCoding class is GYPropertyTypeObject and is not caught here.
+                NSLog(@"DB Error: '%@' of class %@ is not a valid persistent property. Check that it exists and has a supported type.",
+                      property, NSStringFromClass(self));
+                NSAssert(NO, @"Invalid persistent property '%@' of class %@", property, NSStringFromClass(self));
+            }
             [(NSMutableDictionary *)result setObject:@(type) forKey:property];
         }
         objc_setAssociatedObject(self, kPropertyTypesKey, result, OBJC_ASSOCIATION_COPY);
@@ -161,38 +230,71 @@
     return [super resolveInstanceMethod:aSEL];
 }
 
-static const void * const kRelationshipValuesKey = &kRelationshipValuesKey;
-
-- (GYModelObject *)dynamicRelationshipGetter {
-    NSMutableDictionary *relationshipValues = objc_getAssociatedObject(self, kRelationshipValuesKey);
-    NSString *selectorName = NSStringFromSelector(_cmd);
-    GYModelObject *result;
-    @synchronized (relationshipValues) {
-        result = [relationshipValues objectForKey:selectorName];
-        if (result.isFault) {
-            Class modelClass = [result class];
-            result = [modelClass objectForId:[result valueForKey:[modelClass primaryKey]]];
-            if (result) {
-                [relationshipValues setObject:result forKey:selectorName];
-            }
+- (void)storeRelationshipValue:(id)value forProperty:(NSString *)property {
+    if (!property) {
+        return;
+    }
+    @synchronized (self) {
+        NSMutableDictionary *relationshipValues = objc_getAssociatedObject(self, kRelationshipValuesKey);
+        if (!relationshipValues) {
+            relationshipValues = [[NSMutableDictionary alloc] init];
+            objc_setAssociatedObject(self, kRelationshipValuesKey, relationshipValues, OBJC_ASSOCIATION_RETAIN);
+        }
+        if (value) {
+            [relationshipValues setObject:value forKey:property];
+        } else {
+            [relationshipValues removeObjectForKey:property];
         }
     }
-    return result;
 }
 
-- (void)dynamicRelationshipSetter:(GYModelObject *)value {
-    NSMutableDictionary *relationshipValues = objc_getAssociatedObject(self, kRelationshipValuesKey);
-    if (!relationshipValues) {
-        relationshipValues = [[NSMutableDictionary alloc] init];
-        objc_setAssociatedObject(self, kRelationshipValuesKey, relationshipValues, OBJC_ASSOCIATION_RETAIN);
+- (GYModelObject *)dynamicRelationshipGetter {
+    NSString *property = NSStringFromSelector(_cmd);
+    id value = nil;
+    @synchronized (self) {
+        value = [objc_getAssociatedObject(self, kRelationshipValuesKey) objectForKey:property];
     }
-    
-    NSString *property = [[[self class] relationshipSetterNames] objectForKey:NSStringFromSelector(_cmd)];
+
+    if ([value isKindOfClass:[GYModelObject class]]) {
+        GYModelObject *modelObject = value;
+        if (!modelObject.isFault) {
+            return modelObject;
+        }
+        // A fault only knows the primary key; resolve it to the full row. The
+        // query runs outside the lock: holding it across database I/O would let
+        // a getter and a loader of another instance deadlock on each other.
+        Class modelClass = [modelObject class];
+        GYModelObject *result = [modelClass objectForId:[modelObject valueForKey:[modelClass primaryKey]]];
+        if (result) {
+            [self storeRelationshipValue:result forProperty:property];
+        }
+        return result;
+    }
+
     if (value) {
-        [relationshipValues setObject:value forKey:property];
-    } else {
-        [relationshipValues removeObjectForKey:property];
+        // The value was stored as a raw primary key (for example when the row
+        // was read from the database) instead of a model instance.
+        Class propertyClass = [[[self class] propertyClasses] objectForKey:property];
+        if (!propertyClass || ![propertyClass isSubclassOfClass:[GYModelObject class]]) {
+            NSLog(@"DB Error: Cannot resolve relationship '%@' of class %@ to a model class.",
+                  property, NSStringFromClass([self class]));
+            return nil;
+        }
+        GYModelObject *result = [propertyClass objectForId:value];
+        if (result) {
+            [self storeRelationshipValue:result forProperty:property];
+        }
+        return result;
     }
+
+    return nil;
+}
+
+- (void)dynamicRelationshipSetter:(id)value {
+    // The value may be a raw primary key while loading a row, so do not require
+    // it to be a GYModelObject here.
+    NSString *property = [[[self class] relationshipSetterNames] objectForKey:NSStringFromSelector(_cmd)];
+    [self storeRelationshipValue:value forProperty:property];
 }
 
 + (NSSet *)relationshipGetterNames {

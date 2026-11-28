@@ -16,6 +16,11 @@
 
 + (GYPropertyType)propertyTypeOfClass:(Class)classType propertyName:(NSString *)propertyName {
     NSString *type = [GYReflection propertyTypeOfClass:classType propertyName:propertyName];
+    if (!type) {
+        // The property does not exist or has an unsupported type. GYReflection
+        // has already logged the details.
+        return GYPropertyTypeUndefined;
+    }
     if ([@"int" isEqualToString:type] ||
         [@"unsigned" isEqualToString:type] ||
         [@"short" isEqualToString:type] ||
@@ -44,12 +49,26 @@
         if ([propertyClass isSubclassOfClass:[GYModelObject class]]) {
             return GYPropertyTypeRelationship;
         }
-        
+
         if ([propertyClass conformsToProtocol:@protocol(GYTransformableProtocol)]) {
             return GYPropertyTypeTransformable;
         }
+
+        if (propertyClass) {
+            // A real class that is neither a model nor transformable; it gets
+            // archived with NSCoding (see -needSerializationForType:).
+            return GYPropertyTypeObject;
+        }
+
+        // No such class (bad property name, protocol-qualified id, struct ...).
         return GYPropertyTypeUndefined;
     }
+}
+
++ (BOOL)isScalarPropertyType:(GYPropertyType)type {
+    return type == GYPropertyTypeInteger ||
+           type == GYPropertyTypeFloat ||
+           type == GYPropertyTypeBoolean;
 }
 
 #ifdef COLUMN_MAPPING

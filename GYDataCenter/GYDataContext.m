@@ -62,6 +62,12 @@ static const void * const kDispatchQueueSpecificKey = &kDispatchQueueSpecificKey
 @property (nonatomic, strong) GYDBRunner *dbRunner;
 @property (nonatomic, strong) NSMutableDictionary *dataCenterQueues;
 
+- (void)storeObject:(id<GYModelObjectProtocol>)object
+            ofClass:(Class<GYModelObjectProtocol>)modelClass
+            inCache:(NSMutableDictionary *)cache;
+- (id)evictObjectForKey:(id)key fromCache:(NSMutableDictionary *)cache;
+- (void)evictAllObjectsInQueue:(GYDataContextQueue *)queue;
+
 @end
 
 @implementation GYDataContext
@@ -123,7 +129,7 @@ static const void * const kDispatchQueueSpecificKey = &kDispatchQueueSpecificKey
                                                    arguments:@[primaryKey]];
             object = [objects firstObject];
             if (object && !properties.count) {
-                [cache setObject:object forKey:primaryKey];
+                [self storeObject:object ofClass:modelClass inCache:cache];
             }
         }
     }];
@@ -146,7 +152,7 @@ static const void * const kDispatchQueueSpecificKey = &kDispatchQueueSpecificKey
             if (cache) {
                 for (id<GYModelObjectProtocol> object in result) {
                     if (!object.isCacheHit) {
-                        [cache setObject:object forKey:[(id)object valueForKey:[modelClass primaryKey]]];
+                        [self storeObject:object ofClass:modelClass inCache:cache];
                     }
                 }
             }
@@ -180,7 +186,7 @@ static const void * const kDispatchQueueSpecificKey = &kDispatchQueueSpecificKey
                 NSArray *objects = [result firstObject];
                 for (id<GYModelObjectProtocol> object in objects) {
                     if (!object.isCacheHit) {
-                        [cache setObject:object forKey:[(id)object valueForKey:[leftClass primaryKey]]];
+                        [self storeObject:object ofClass:leftClass inCache:cache];
                     }
                 }
             }
@@ -191,7 +197,7 @@ static const void * const kDispatchQueueSpecificKey = &kDispatchQueueSpecificKey
                 NSArray *objects = [result objectAtIndex:1];
                 for (id<GYModelObjectProtocol> object in objects) {
                     if (!object.isCacheHit) {
-                        [cache setObject:object forKey:[(id)object valueForKey:[rightClass primaryKey]]];
+                        [self storeObject:object ofClass:rightClass inCache:cache];
                     }
                 }
             }
@@ -235,6 +241,13 @@ static const void * const kDispatchQueueSpecificKey = &kDispatchQueueSpecificKey
         NSAssert(NO, @"Object cannot be nil");
         return;
     }
+    if (object.isFault) {
+        // The runner refuses to save it, so do not let it into the cache either.
+        NSLog(@"DB Error: Refusing to save fault object of class %@.",
+              NSStringFromClass([object class]));
+        NSAssert(NO, @"Cannot save a fault object.");
+        return;
+    }
     
     Class<GYModelObjectProtocol> modelClass = [object class];
     GYDataContextQueue *queue = [self queueForDBName:[modelClass dbName]];
@@ -244,10 +257,12 @@ static const void * const kDispatchQueueSpecificKey = &kDispatchQueueSpecificKey
             return;
         }
         [(id)object setValue:@YES forKey:@"saving"];
-        [self.dbRunner saveObject:object];
-        NSMutableDictionary *cache = [self tableCacheFromDBCache:queue.cache class:modelClass];
-        if (cache) {
-            [cache setObject:object forKey:[(id)object valueForKey:[modelClass primaryKey]]];
+        BOOL saved = [self.dbRunner saveObject:object];
+        if (saved) {
+            NSMutableDictionary *cache = [self tableCacheFromDBCache:queue.cache class:modelClass];
+            if (cache) {
+                [self storeObject:object ofClass:modelClass inCache:cache];
+            }
         }
         [(id)object setValue:@NO forKey:@"saving"];
     }];
@@ -265,9 +280,8 @@ static const void * const kDispatchQueueSpecificKey = &kDispatchQueueSpecificKey
     
     [queue dispatchSync:^{
         NSMutableDictionary *cache = [self tableCacheFromDBCache:queue.cache class:modelClass];
-        id object = [cache objectForKey:primaryKey];
+        id object = [self evictObjectForKey:primaryKey fromCache:cache];
         if (object) {
-            [cache removeObjectForKey:primaryKey];
             [object setValue:@YES forKey:@"deleted"];
         }
         NSString *where = [self whereIdSqlForClass:modelClass];
@@ -289,9 +303,8 @@ static const void * const kDispatchQueueSpecificKey = &kDispatchQueueSpecificKey
         NSMutableDictionary *cache = [self tableCacheFromDBCache:queue.cache class:modelClass];
         if (cache) {
             for (id singleId in ids) {
-                id object = [cache objectForKey:singleId];
+                id object = [self evictObjectForKey:singleId fromCache:cache];
                 if (object) {
-                    [cache removeObjectForKey:singleId];
                     [object setValue:@YES forKey:@"deleted"];
                 }
             }
@@ -312,16 +325,40 @@ static const void * const kDispatchQueueSpecificKey = &kDispatchQueueSpecificKey
     }
     
     GYDataContextQueue *queue = [self queueForDBName:[modelClass dbName]];
-    
+
     [queue dispatchSync:^{
+        if (![self setHasUpdatableValues:set forClass:modelClass]) {
+            NSLog(@"DB Warning: updateObject: the set contains only the primary key; nothing to update.");
+            return;
+        }
+
         NSMutableDictionary *cache = [self tableCacheFromDBCache:queue.cache class:modelClass];
-        [cache removeObjectForKey:primaryKey];
-        
+        id cachedObject = [cache objectForKey:primaryKey];
+
         NSString *where = [self whereIdSqlForClass:modelClass];
-        [self.dbRunner updateClass:modelClass
-                               set:set
-                             where:where
-                         arguments:@[primaryKey]];
+        NSInteger affectedRows = [self.dbRunner updateClass:modelClass
+                                                        set:set
+                                                      where:where
+                                                  arguments:@[primaryKey]];
+        if (affectedRows < 0) {
+            // The UPDATE failed (already logged). The cached object still
+            // matches the database, so keep it.
+            return;
+        }
+        if (affectedRows == 0) {
+            // The row no longer exists; drop the ghost entry.
+            [self evictObjectForKey:primaryKey fromCache:cache];
+            return;
+        }
+        if (cachedObject && !((id<GYModelObjectProtocol>)cachedObject).isFault) {
+            // Apply the same values SQLite just wrote, instead of evicting:
+            // eviction loses the one-instance-per-row guarantee, and reloading
+            // would not see uncommitted writes in other transactions.
+            [self applySet:set toObject:cachedObject ofClass:modelClass];
+        } else {
+            // No instance, or only a fault that does not know the new values.
+            [self evictObjectForKey:primaryKey fromCache:cache];
+        }
     }];
 }
 
@@ -340,32 +377,51 @@ static const void * const kDispatchQueueSpecificKey = &kDispatchQueueSpecificKey
     [queue dispatchSync:^{
         NSMutableDictionary *cache = [self tableCacheFromDBCache:queue.cache class:modelClass];
         result = [cache objectForKey:primaryKey];
-        if (result) {
-            result = [result copy];
-            for (NSString *key in set) {
-                id value = [set objectForKey:key];
-                if (value == [NSNull null]) {
-                    [result setValue:nil forKey:key];
-                } else {
-                    [result setValue:value forKey:key];
-                }
-            }
-        }
+
         NSString *where = [self whereIdSqlForClass:modelClass];
         NSArray *arguments = @[primaryKey];
-        [self.dbRunner updateClass:modelClass
-                               set:set
-                             where:where
-                         arguments:arguments];
-        
-        if (!result) {
+
+        if (![self setHasUpdatableValues:set forClass:modelClass]) {
+            // The primary key is never updated, so a set that contains only it
+            // is a no-op, not a failure. Return the existing object unchanged.
+            NSLog(@"DB Warning: updateAndReturnObject: the set contains only the primary key; nothing to update.");
+            if (!result) {
+                result = [self.dbRunner objectsOfClass:modelClass
+                                           properties:nil
+                                                where:where
+                                            arguments:arguments].firstObject;
+                [self storeObject:result ofClass:modelClass inCache:cache];
+            }
+            return;
+        }
+
+        NSInteger affectedRows = [self.dbRunner updateClass:modelClass
+                                                        set:set
+                                                      where:where
+                                                  arguments:arguments];
+
+        if (affectedRows < 0) {
+            // The UPDATE failed (already logged). Keep the cache untouched and
+            // do not pretend the values were saved.
+            result = nil;
+        } else if (result && affectedRows == 0) {
+            // The row no longer exists, so the cached instance is stale. Never
+            // expose values that were not persisted (and drop the ghost entry).
+            [self evictObjectForKey:primaryKey fromCache:cache];
+            result = nil;
+        } else if (result && !((id<GYModelObjectProtocol>)result).isFault) {
+            // Update the cached instance in place instead of replacing it with a
+            // copy: a copy breaks the one-instance-per-row guarantee, and copying
+            // a fault would fabricate values for the columns it never loaded.
+            [self applySet:set toObject:result ofClass:modelClass];
+        } else {
+            // No cached object, or only a fault: load the row the update just
+            // produced and cache that instance.
             result = [self.dbRunner objectsOfClass:modelClass
                                         properties:nil
                                              where:where
                                          arguments:arguments].firstObject;
-        }
-        if (result) {
-            [cache setObject:result forKey:primaryKey];
+            [self storeObject:result ofClass:modelClass inCache:cache];
         }
     }];
     return result;
@@ -378,29 +434,53 @@ static const void * const kDispatchQueueSpecificKey = &kDispatchQueueSpecificKey
     GYDataContextQueue *queue = [self queueForDBName:[modelClass dbName]];
     
     [queue dispatchAsync:^{
+        if (![self setHasUpdatableValues:set forClass:modelClass]) {
+            NSLog(@"DB Warning: updateObjects: the set contains only the primary key; nothing to update.");
+            return;
+        }
+
         NSString *simplifiedWhere = where;
         NSArray *simplifiedArguments = arguments;
-        
+
         NSMutableDictionary *cache = [self tableCacheFromDBCache:queue.cache class:modelClass];
+        NSArray *ids = nil;
         if (cache) {
-            NSArray *ids = [self.dbRunner idsOfClass:modelClass
-                                               where:where
-                                           arguments:arguments];
+            ids = [self.dbRunner idsOfClass:modelClass
+                                      where:where
+                                  arguments:arguments];
             if (!ids.count) return;
             if (ids.count == 1) {
                 simplifiedWhere = [self whereIdSqlForClass:modelClass];
                 simplifiedArguments = ids;
             }
-            
+        }
+
+        NSInteger affectedRows = [self.dbRunner updateClass:modelClass
+                                                        set:set
+                                                      where:simplifiedWhere
+                                                  arguments:simplifiedArguments];
+        if (!ids.count) {
+            return;
+        }
+
+        if (affectedRows < 0 || (NSUInteger)affectedRows != ids.count) {
+            // The UPDATE failed, or it touched a different number of rows than
+            // were collected (a concurrent write). The new values are unknown,
+            // so drop the entries instead of keeping stale instances.
             for (id singleId in ids) {
-                [cache removeObjectForKey:singleId];
+                [self evictObjectForKey:singleId fromCache:cache];
+            }
+            return;
+        }
+
+        for (id singleId in ids) {
+            id object = [cache objectForKey:singleId];
+            if (object && !((id<GYModelObjectProtocol>)object).isFault) {
+                [self applySet:set toObject:object ofClass:modelClass];
+            } else {
+                [self evictObjectForKey:singleId fromCache:cache];
             }
         }
-        
-        [self.dbRunner updateClass:modelClass
-                               set:set
-                             where:simplifiedWhere
-                         arguments:simplifiedArguments];
     }];
 }
 
@@ -415,14 +495,34 @@ static const void * const kDispatchQueueSpecificKey = &kDispatchQueueSpecificKey
     }
 }
 
-- (void)inTransaction:(dispatch_block_t)block
+- (BOOL)inTransaction:(dispatch_block_t)block
                dbName:(NSString *)dbName {
     GYDataContextQueue *queue = [self queueForDBName:dbName];
+    __block BOOL committed = YES;
     [queue dispatchSync:^{
         [self.dbRunner beginTransactionForDbName:dbName];
-        block();
-        [self.dbRunner commitTransactionForDbName:dbName];
+        @try {
+            block();
+        } @catch (NSException *exception) {
+            // Without this, a throwing block leaves the transaction open and the
+            // auto-commit timer suspended, so every later write silently joins a
+            // transaction that is never committed.
+            [self.dbRunner rollbackTransactionForDbName:dbName];
+            // Objects changed inside the block (including newly saved ones) now
+            // differ from the database. Drop every table cache of this dbName so
+            // later reads come from the database instead of uncommitted state.
+            [self evictAllObjectsInQueue:queue];
+            @throw;
+        }
+        BOOL rolledBack = [self.dbRunner commitTransactionForDbName:dbName];
+        if (rolledBack) {
+            // The transaction was discarded because a nested block failed; the
+            // cached objects now hold values that were never committed.
+            [self evictAllObjectsInQueue:queue];
+            committed = NO;
+        }
     }];
+    return committed;
 }
 
 - (void)vacuumAllDBs {
@@ -437,8 +537,11 @@ static const void * const kDispatchQueueSpecificKey = &kDispatchQueueSpecificKey
     for (NSString *dbName in dataCenterQueues.allKeys) {
         GYDataContextQueue *queue = [dataCenterQueues objectForKey:dbName];
         [queue dispatchSync:^{
-            [self.dbRunner synchronizeDB:dbName];
-            [queue.cache removeAllObjects];
+            // Keep the cache when synchronization was deferred, so objects that
+            // belong to an open transaction are not dropped from the identity map.
+            if ([self.dbRunner synchronizeDB:dbName]) {
+                [self evictAllObjectsInQueue:queue];
+            }
         }];
     }
 }
@@ -458,7 +561,7 @@ static const void * const kDispatchQueueSpecificKey = &kDispatchQueueSpecificKey
                 for (id key in tableCache.allKeys) {
                     id object = [tableCache objectForKey:key];
                     if (CFGetRetainCount((__bridge CFTypeRef)object) == 2) {
-                        [tableCache removeObjectForKey:key];
+                        [self evictObjectForKey:key fromCache:tableCache];
                     }
                 }
             }
@@ -480,10 +583,93 @@ static const void * const kDispatchQueueSpecificKey = &kDispatchQueueSpecificKey
     Class modelClass = [modelObject class];
     GYDataContextQueue *queue = [self queueForDBName:[modelClass dbName]];
     NSMutableDictionary *cache = [self tableCacheFromDBCache:queue.cache class:modelClass];
-    [cache setObject:modelObject forKey:[(id)modelObject valueForKey:[modelClass primaryKey]]];
+    [self storeObject:modelObject ofClass:modelClass inCache:cache];
 }
 
 #pragma mark - Utilities
+
+- (BOOL)setHasUpdatableValues:(NSDictionary *)set
+                     forClass:(Class<GYModelObjectProtocol>)modelClass {
+    NSString *objectPrimaryKey = [modelClass primaryKey];
+    for (NSString *key in set) {
+        if (!objectPrimaryKey || ![key isEqualToString:objectPrimaryKey]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (void)applySet:(NSDictionary *)set
+        toObject:(id<GYModelObjectProtocol>)object
+         ofClass:(Class<GYModelObjectProtocol>)modelClass {
+    NSString *objectPrimaryKey = [modelClass primaryKey];
+    NSDictionary *propertyTypes = [modelClass propertyTypes];
+    for (NSString *key in set) {
+        // The primary key is never updated (updateClass ignores it), so applying
+        // it here would desync the cache key from the instance.
+        if (objectPrimaryKey && [key isEqualToString:objectPrimaryKey]) {
+            continue;
+        }
+        id value = [set objectForKey:key];
+        if (value == [NSNull null]) {
+            GYPropertyType propertyType = [[propertyTypes objectForKey:key] unsignedIntegerValue];
+            // A scalar property cannot take nil through KVC; mirror the zero
+            // that a NULL scalar column reads back as.
+            value = [GYDCUtilities isScalarPropertyType:propertyType] ? @(0) : nil;
+        }
+        [(id)object setValue:value forKey:key];
+    }
+}
+
+- (void)storeObject:(id<GYModelObjectProtocol>)object
+            ofClass:(Class<GYModelObjectProtocol>)modelClass
+            inCache:(NSMutableDictionary *)cache {
+    if (!cache || !object) {
+        return;
+    }
+    NSString *primaryKey = [modelClass primaryKey];
+    if (!primaryKey) {
+        return;
+    }
+    id objectId = [(id)object valueForKey:primaryKey];
+    if (!objectId || objectId == [NSNull null]) {
+        // Rows without a primary key (e.g. the absent side of a LEFT JOIN)
+        // cannot be looked up, so they must not enter the cache.
+        return;
+    }
+    id existing = [cache objectForKey:objectId];
+    if (existing && existing != object) {
+        // The displaced instance is no longer in the cache; reset the flag so
+        // that a later query does not mistake it for a cache hit.
+        [existing setValue:@NO forKey:@"cacheHit"];
+    }
+    [cache setObject:object forKey:objectId];
+}
+
+- (id)evictObjectForKey:(id)key fromCache:(NSMutableDictionary *)cache {
+    if (!cache || !key) {
+        return nil;
+    }
+    id object = [cache objectForKey:key];
+    if (!object) {
+        return nil;
+    }
+    [cache removeObjectForKey:key];
+    // cacheHit means "this instance is already in the cache during the current
+    // query"; once evicted it must not suppress re-caching of a new instance.
+    [object setValue:@NO forKey:@"cacheHit"];
+    return object;
+}
+
+- (void)evictAllObjectsInQueue:(GYDataContextQueue *)queue {
+    NSDictionary *tables = [queue.cache copy];
+    for (NSMutableDictionary *tableCache in tables.allValues) {
+        for (id object in tableCache.allValues) {
+            [object setValue:@NO forKey:@"cacheHit"];
+        }
+    }
+    [queue.cache removeAllObjects];
+}
 
 - (GYDataContextQueue *)queueForDBName:(NSString *)dbName {
     if (!dbName.length) {
@@ -510,11 +696,13 @@ static const void * const kDispatchQueueSpecificKey = &kDispatchQueueSpecificKey
         return nil;
     }
     
-    NSString *tableName = [modelClass tableName];
-    NSMutableDictionary *tableCache = [cache objectForKey:tableName];
+    // Key by class name, not table name: two classes can map to the same table
+    // (different property subsets), and they must not share instances.
+    NSString *cacheKey = NSStringFromClass(modelClass);
+    NSMutableDictionary *tableCache = [cache objectForKey:cacheKey];
     if (!tableCache) {
         tableCache = [[NSMutableDictionary alloc] init];
-        [cache setObject:tableCache forKey:tableName];
+        [cache setObject:tableCache forKey:cacheKey];
     }
     return tableCache;
 }
